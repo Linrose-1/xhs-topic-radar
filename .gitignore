@@ -1,0 +1,16 @@
+.worktrees/
+.superpowers/
+.env
+.venv/
+.venv-*/
+uv.lock
+.test-deps/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+reports/weekly/*.tmp
+reports/weekly/*.partial
+data/manual/issues.json
