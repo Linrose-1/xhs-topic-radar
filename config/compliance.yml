@@ -1,0 +1,6 @@
+allowed_hosts:
+  - www.xiaohongshu.com
+title_max_chars: 180
+snippet_max_chars: 500
+retention_days: 90
+collection_enabled: true

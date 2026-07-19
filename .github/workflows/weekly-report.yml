@@ -1,0 +1,216 @@
+name: Publish weekly topic report
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+      timezone: "Asia/Shanghai"
+  workflow_dispatch:
+    inputs:
+      as_of:
+        description: Analysis date in YYYY-MM-DD (defaults to Shanghai today)
+        required: false
+        type: string
+      use_ai:
+        description: Enable optional AI wording enhancement
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: xhs-radar-default-branch
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PIP_CONSTRAINT: .github/workflows/constraints.txt
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install constrained dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --constraint "$PIP_CONSTRAINT" hatchling==1.31.0
+          python -m pip install --disable-pip-version-check --constraint "$PIP_CONSTRAINT" --no-build-isolation -e .
+
+      - name: Install optional AI dependencies
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.use_ai }}
+        run: python -m pip install --disable-pip-version-check --constraint "$PIP_CONSTRAINT" --no-build-isolation -e '.[ai]'
+
+      - name: Compute trusted report metadata
+        id: metadata
+        env:
+          REQUESTED_AS_OF: ${{ inputs.as_of || '' }}
+        run: |
+          python - <<'PY'
+          from datetime import date, datetime
+          import os
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+
+          requested = os.environ["REQUESTED_AS_OF"].strip()
+          if requested:
+              try:
+                  as_of = date.fromisoformat(requested)
+              except ValueError:
+                  raise SystemExit("as_of must be a valid YYYY-MM-DD date") from None
+              if requested != as_of.isoformat():
+                  raise SystemExit("as_of must use canonical YYYY-MM-DD form")
+          else:
+              as_of = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+
+          year, week, _ = as_of.isocalendar()
+          week_key = f"{year}-W{week:02d}"
+          output = Path(os.environ["GITHUB_OUTPUT"])
+          with output.open("a", encoding="utf-8") as handle:
+              print(f"as_of={as_of.isoformat()}", file=handle)
+              print(f"week_key={week_key}", file=handle)
+              print(f"title=选题周报 {week_key}", file=handle)
+              print(f"report=reports/weekly/{week_key}.md", file=handle)
+          PY
+
+      - name: Generate deterministic report
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.use_ai) }}
+        run: xhs-radar weekly-report --root . --as-of "${{ steps.metadata.outputs.as_of }}" --no-ai
+
+      - name: Generate AI-enhanced report
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.use_ai }}
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: gpt-5-mini
+        run: |
+          if [ -z "$OPENAI_API_KEY" ]; then
+            echo "::error::OPENAI_API_KEY is required when use_ai is enabled."
+            exit 1
+          fi
+          xhs-radar weekly-report --root . --as-of "${{ steps.metadata.outputs.as_of }}" --ai
+
+      - name: Commit weekly reports
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "xhs-topic-radar[bot]"
+          git config user.email "xhs-topic-radar[bot]@users.noreply.github.com"
+          git add data/processed reports
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "report: publish weekly topic radar"
+
+          askpass="$RUNNER_TEMP/git-askpass.sh"
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'case "$1" in' \
+            '  *Username*) printf "%s\n" "x-access-token" ;;' \
+            '  *Password*) printf "%s\n" "$GH_TOKEN" ;;' \
+            '  *) exit 1 ;;' \
+            'esac' > "$askpass"
+          chmod 700 "$askpass"
+          trap 'rm -f "$askpass"' EXIT
+          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+
+          for attempt in 1 2 3; do
+            git fetch origin "$TARGET_BRANCH"
+            if ! git rebase "origin/$TARGET_BRANCH"; then
+              git rebase --abort
+              echo "::error::Default-branch changes conflict with weekly reports; resolve the conflict manually."
+              exit 1
+            fi
+            if git push origin "HEAD:$TARGET_BRANCH"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Default branch changed repeatedly; rerun the workflow."
+              exit 1
+            fi
+          done
+
+      - name: Find existing weekly issue
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_TITLE: ${{ steps.metadata.outputs.title }}
+        run: |
+          set -euo pipefail
+          gh issue list --state all --search "$ISSUE_TITLE in:title" --limit 100 --json number,title > "$RUNNER_TEMP/weekly-issues.json"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          source = Path(os.environ["RUNNER_TEMP"]) / "weekly-issues.json"
+          with source.open(encoding="utf-8") as handle:
+              issues = json.load(handle)
+          if not isinstance(issues, list):
+              raise SystemExit("gh issue list returned an invalid JSON document")
+          title = os.environ["ISSUE_TITLE"]
+          matches = sorted(
+              item["number"]
+              for item in issues
+              if isinstance(item, dict)
+              and isinstance(item.get("number"), int)
+              and item.get("title") == title
+          )
+          output = Path(os.environ["GITHUB_OUTPUT"])
+          with output.open("a", encoding="utf-8") as handle:
+              print(f"issue_number={matches[0] if matches else ''}", file=handle)
+          PY
+
+      - name: Verify weekly-report label
+        if: ${{ steps.issue.outputs.issue_number == '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh label list --search weekly-report --limit 100 --json name > "$RUNNER_TEMP/weekly-labels.json"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          source = Path(os.environ["RUNNER_TEMP"]) / "weekly-labels.json"
+          with source.open(encoding="utf-8") as handle:
+              labels = json.load(handle)
+          exists = isinstance(labels, list) and any(
+              isinstance(item, dict) and item.get("name") == "weekly-report"
+              for item in labels
+          )
+          if not exists:
+              raise SystemExit(
+                  "weekly-report label is missing; create it in repository settings and rerun"
+              )
+          PY
+
+      - name: Update weekly issue
+        if: ${{ steps.issue.outputs.issue_number != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ steps.issue.outputs.issue_number }}
+          ISSUE_TITLE: ${{ steps.metadata.outputs.title }}
+          REPORT_PATH: ${{ steps.metadata.outputs.report }}
+        run: gh issue edit "$ISSUE_NUMBER" --title "$ISSUE_TITLE" --body-file "$REPORT_PATH" > "$RUNNER_TEMP/issue-result.txt"
+
+      - name: Create weekly issue
+        if: ${{ steps.issue.outputs.issue_number == '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_TITLE: ${{ steps.metadata.outputs.title }}
+          REPORT_PATH: ${{ steps.metadata.outputs.report }}
+        run: gh issue create --title "$ISSUE_TITLE" --body-file "$REPORT_PATH" --label weekly-report > "$RUNNER_TEMP/issue-result.txt"

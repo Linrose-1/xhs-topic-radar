@@ -1,0 +1,16 @@
+{
+  "web": {
+    "results": [
+      {
+        "title": "AI变现真实讨论",
+        "description": "公开搜索摘要",
+        "url": "https://www.xiaohongshu.com/explore/abc?utm_source=test"
+      },
+      {
+        "title": "Unrelated",
+        "description": "Rejected",
+        "url": "https://example.com/post"
+      }
+    ]
+  }
+}

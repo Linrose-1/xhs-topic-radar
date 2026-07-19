@@ -1,0 +1,26 @@
+name: 提交公开内容链接
+description: 提交人工发现的公开链接，供维护者审核
+title: "[source] "
+body:
+  - type: markdown
+    attributes:
+      value: "仅提交公开链接；不要填写个人信息、登录信息或非公开材料。维护者审核通过并添加 source-link 标签后，链接才会进入采集。"
+  - type: input
+    id: url
+    attributes:
+      label: URL
+      placeholder: https://www.xiaohongshu.com/explore/...
+    validations:
+      required: true
+  - type: input
+    id: keyword
+    attributes:
+      label: Keyword
+      placeholder: 宝妈转行
+    validations:
+      required: true
+  - type: textarea
+    id: note
+    attributes:
+      label: Note
+      description: 只记录你观察到的主题，不粘贴完整正文。

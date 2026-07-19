@@ -1,0 +1,132 @@
+name: Collect public signals
+
+on:
+  schedule:
+    - cron: "30 8 * * *"
+      timezone: "Asia/Shanghai"
+  workflow_dispatch:
+
+concurrency:
+  group: xhs-radar-default-branch
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PIP_CONSTRAINT: .github/workflows/constraints.txt
+    steps:
+      - name: Check out the default branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Install constrained dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --constraint "$PIP_CONSTRAINT" hatchling==1.31.0
+          python -m pip install --disable-pip-version-check --constraint "$PIP_CONSTRAINT" --no-build-isolation -e .
+
+      - name: Verify source-link label
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh label list --limit 1000 --json name > "$RUNNER_TEMP/source-link-labels.json"
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          source = Path(os.environ["RUNNER_TEMP"]) / "source-link-labels.json"
+          try:
+              with source.open(encoding="utf-8") as handle:
+                  labels = json.load(handle)
+          except (OSError, json.JSONDecodeError):
+              print(
+                  "Could not verify the source-link label; check GitHub Issues access and rerun.",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1) from None
+          if not isinstance(labels, list):
+              print(
+                  "Could not verify the source-link label; gh returned invalid JSON.",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+          exists = any(
+              isinstance(item, dict) and item.get("name") == "source-link"
+              for item in labels
+          )
+          if not exists:
+              print(
+                  "source-link label is missing; create it in repository "
+                  "Settings > Issues > Labels, then rerun this workflow.",
+                  file=sys.stderr,
+              )
+              raise SystemExit(1)
+          PY
+
+      - name: Export manually submitted links
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh issue list --label source-link --state open --json number,title,body,createdAt > data/manual/issues.json
+
+      - name: Collect public signals
+        env:
+          BRAVE_SEARCH_API_KEY: ${{ secrets.BRAVE_SEARCH_API_KEY }}
+        run: xhs-radar collect --root .
+
+      - name: Commit collected data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name "xhs-topic-radar[bot]"
+          git config user.email "xhs-topic-radar[bot]@users.noreply.github.com"
+          git add data/raw
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "data: collect public signals"
+
+          askpass="$RUNNER_TEMP/git-askpass.sh"
+          printf '%s\n' \
+            '#!/bin/sh' \
+            'case "$1" in' \
+            '  *Username*) printf "%s\n" "x-access-token" ;;' \
+            '  *Password*) printf "%s\n" "$GH_TOKEN" ;;' \
+            '  *) exit 1 ;;' \
+            'esac' > "$askpass"
+          chmod 700 "$askpass"
+          trap 'rm -f "$askpass"' EXIT
+          export GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0
+
+          for attempt in 1 2 3; do
+            git fetch origin "$TARGET_BRANCH"
+            if ! git rebase "origin/$TARGET_BRANCH"; then
+              git rebase --abort
+              echo "::error::Default-branch changes conflict with collected data; resolve the conflict manually."
+              exit 1
+            fi
+            if git push origin "HEAD:$TARGET_BRANCH"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Default branch changed repeatedly; rerun the workflow."
+              exit 1
+            fi
+          done
